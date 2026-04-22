@@ -1,0 +1,277 @@
+/* Filename: Lab 6 Main Task 6.cpp
+Author: Musa Khizar
+Date: 22/04/2025
+*/
+
+#include "mbed.h"
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+using namespace std::chrono;
+
+// --- Communication and Hardware Setup ---
+static BufferedSerial uart(USBTX, USBRX, 9600);
+I2C i2c(D14, D15);
+#define LCD_ADDR 0x4E // I2C address for the PCF8574 adapter
+
+// --- Keypad Configuration ---
+BusOut rows(PB_3, PB_5, PC_7, PA_15);
+DigitalIn col1(PB_12);
+DigitalIn col2(PB_13);
+DigitalIn col3(PB_15);
+DigitalIn col4(PC_6);
+DigitalIn* cols[] = {&col1, &col2, &col3, &col4};
+
+char keys[4][4] = {
+    {'1', '2', '3', 'A'},
+    {'4', '5', '6', 'B'},
+    {'7', '8', '9', 'C'},
+    {'*', '0', '#', 'D'}
+};
+
+// --- Peripherals ---
+AnalogIn tempSensor(A1);
+AnalogIn pot(A0);
+DigitalOut buzzer(PE_10);
+DigitalOut alarmLed(LED1);
+
+// --- System State Variables ---
+bool alarmActive    = false;
+bool cooldownActive = false;
+char enteredCode[6];
+int  codePos        = 0;
+const char* secretCode = "1A2B3";
+
+// --- System Timers ---
+Timer blinkTimer;    // Controls LED flashing speed
+Timer updateTimer;   // Controls the 2-second status refresh
+Timer cooldownTimer; // Controls the 5-second "Alarm Off" display
+Timer lcdTimer;      // Controls the 60-second periodic heartbeat
+
+// =============================================
+// LCD DRIVER - Handling I2C Communication
+// =============================================
+
+void lcdWriteByte(uint8_t data) {
+    char buf[1] = {(char)data};
+    i2c.write(LCD_ADDR, buf, 1);
+}
+
+// Sends data in 4-bit nibbles as required by the HD44780 controller
+void lcdNibble(uint8_t nibble, bool rs) {
+    uint8_t d = (nibble & 0xF0) | 0x08; // 0x08 keeps the backlight bit high
+    if (rs) d |= 0x01;                  // RS high for data, low for command
+    lcdWriteByte(d | 0x04);             // Pulse Enable high
+    thread_sleep_for(1);
+    lcdWriteByte(d);                    // Pulse Enable low
+    thread_sleep_for(1);
+}
+
+void lcdCmd(uint8_t cmd) {
+    lcdNibble(cmd & 0xF0, false);
+    lcdNibble((cmd << 4) & 0xF0, false);
+    thread_sleep_for(2);
+}
+
+void lcdChar(uint8_t data) {
+    lcdNibble(data & 0xF0, true);
+    lcdNibble((data << 4) & 0xF0, true);
+    thread_sleep_for(2);
+}
+
+void lcdInit() {
+    thread_sleep_for(50);
+    lcdNibble(0x30, false); thread_sleep_for(5);
+    lcdNibble(0x30, false); thread_sleep_for(1);
+    lcdNibble(0x30, false); thread_sleep_for(1);
+    lcdNibble(0x20, false); thread_sleep_for(1);
+    lcdCmd(0x28); // 4-bit, 2-line mode
+    lcdCmd(0x0C); // Display ON, Cursor OFF
+    lcdCmd(0x06); // Increment mode
+    lcdCmd(0x01); // Clear display
+    thread_sleep_for(5);
+}
+
+void lcdSetCursor(int row, int col) {
+    uint8_t offsets[] = {0x00, 0x40, 0x14, 0x54};
+    lcdCmd(0x80 | (offsets[row] + col));
+}
+
+// LCD ROW FIX: Overwrites the full 20-char line to stop ghosting
+void lcdRow(int row, const char* msg) {
+    lcdSetCursor(row, 0);
+    int len = 0;
+    while (msg[len] != '\0' && len < 20) {
+        lcdChar(msg[len]);
+        len++;
+    }
+    // Manually pad remaining space with blanks
+    for (int i = len; i < 20; i++) {
+        lcdChar(' ');
+    }
+}
+
+void lcdClearAll() {
+    lcdCmd(0x01);
+    thread_sleep_for(5);
+}
+
+// =============================================
+// HELPERS & MAIN LOGIC
+// =============================================
+
+int fInt(float f) { return (int)f; }
+int fDec(float f) {
+    int dec = (int)((f - (int)f) * 10);
+    if (dec < 0) dec = -dec;
+    return dec;
+}
+
+void sendMsg(const char* m) {
+    uart.write(m, strlen(m));
+}
+
+char getKey() {
+    col1.mode(PullUp); col2.mode(PullUp); col3.mode(PullUp); col4.mode(PullUp);
+    for (int r = 0; r < 4; r++) {
+        rows = (0xF & ~(1 << r));
+        thread_sleep_for(5);
+        for (int c = 0; c < 4; c++) {
+            if (cols[c]->read() == 0) {
+                thread_sleep_for(20);
+                if (cols[c]->read() == 0) {
+                    while (cols[c]->read() == 0);
+                    thread_sleep_for(20);
+                    return keys[r][c];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int main()
+{
+    // Start all timers
+    blinkTimer.start();
+    updateTimer.start();
+    cooldownTimer.start();
+    lcdTimer.start();
+
+    buzzer = 0; alarmLed = 0;
+
+    thread_sleep_for(2000);
+    sendMsg("\r\n=== Smart Home System Lab 6 ===\r\n");
+    sendMsg("Deactivation code: 1A2B3#\r\n\n");
+
+    i2c.frequency(100000);
+    lcdInit();
+    lcdClearAll();
+
+    while (true) {
+        // --- 1. Read Sensors ---
+        float p        = pot.read();
+        float tThresh  = 25.0f + (p * 12.0f); // Map pot to threshold range
+        float gThresh  = p * 800.0f;
+        float currentT = tempSensor.read() * 330.0f; // Convert AnalogIn to Celsius
+        float currentG = 0.0f; // Simulated gas
+
+        bool tempWarn = (currentT > tThresh);
+        bool gasWarn  = (currentG > gThresh && gThresh > 0);
+
+        // --- 2. Post-Alarm Reset (5 second window) ---
+        if (cooldownActive && cooldownTimer.elapsed_time() > seconds(5)) {
+            cooldownActive = false;
+            lcdClearAll();
+        }
+
+        // --- 3. 60-Second LCD Heartbeat ---
+        if (!alarmActive && lcdTimer.elapsed_time() > seconds(60)) {
+            lcdTimer.reset();
+            char buf[21];
+            snprintf(buf, 21, "Alarm: OFF");
+            lcdRow(0, buf);
+            sendMsg(">> 60s: Alarm state sent to LCD\r\n");
+        }
+
+        // --- 4. 2-Second Main Status Update ---
+        if (!alarmActive && !cooldownActive && updateTimer.elapsed_time() > seconds(2)) {
+            updateTimer.reset();
+            char lbuf[21];
+            snprintf(lbuf, 21, "T:%d.%dC Th:%d.%dC", fInt(currentT), fDec(currentT), fInt(tThresh), fDec(tThresh));
+            lcdRow(0, lbuf);
+            snprintf(lbuf, 21, "Gas: %dppm", (int)currentG);
+            lcdRow(1, lbuf);
+            lcdRow(2, "Status: Normal");
+            lcdRow(3, "Press 4:Gas 5:Temp");
+        }
+
+        // --- 5. Alarm Trigger Logic ---
+        if (!alarmActive && !cooldownActive && (tempWarn || gasWarn)) {
+            alarmActive = true;
+            buzzer      = 1;
+            
+            sendMsg(">> ALARM TRIGGERED: Check LCD\r\n");
+            sendMsg("Enter 5-digit code + # to deactivate:\r\n");
+
+            lcdClearAll();
+            lcdRow(0, "!! ALARM TRIGGERED!");
+            lcdRow(2, "Enter 5-digit code");
+            lcdRow(3, "then press #");
+        }
+
+        // --- 6. Alarm Peripheral Feedback ---
+        if (alarmActive && blinkTimer.elapsed_time() > milliseconds(200)) {
+            alarmLed = (alarmLed.read() == 0) ? 1 : 0; // Toggle LED1
+            blinkTimer.reset();
+        }
+
+        // --- 7. Keypad and Manual Reports ---
+        char k = getKey();
+        if (k != 0) {
+            // Key 4: Manual Gas Report (Holds the screen by resetting updateTimer)
+            if (k == '4' && !alarmActive) {
+                updateTimer.reset(); 
+                char buf[21];
+                snprintf(buf, 21, "Gas:%dppm %s", (int)currentG, gasWarn ? "!! WARN" : "OK");
+                lcdRow(2, buf);
+                sendMsg(">> Key 4 pressed\r\n");
+
+            // Key 5: Manual Temperature Report
+            } else if (k == '5' && !alarmActive) {
+                updateTimer.reset(); 
+                char buf[21];
+                snprintf(lbuf, 21, "T:%d.%dC %s", fInt(currentT), fDec(currentT), tempWarn ? "!! WARN" : "OK");
+                lcdRow(3, buf);
+                sendMsg(">> Key 5 pressed\r\n");
+
+            // Submit deactivation code
+            } else if (k == '#' && alarmActive) {
+                enteredCode[codePos] = '\0';
+                if (codePos == 5 && strcmp(enteredCode, secretCode) == 0) {
+                    alarmActive = false; cooldownActive = true;
+                    buzzer = 0; alarmLed = 0; codePos = 0;
+                    cooldownTimer.reset();
+                    sendMsg("\r\n>> Correct code! Alarm off.\r\n\n");
+                    lcdClearAll();
+                    lcdRow(0, "Alarm OFF");
+                    lcdRow(1, "Code Correct!");
+                } else {
+                    codePos = 0;
+                    sendMsg("\r\n>> Wrong code. Try again:\r\n");
+                    lcdRow(2, "Wrong code!");
+                }
+
+            // Inputting digits during Alarm (Feedback on PuTTY and LCD)
+            } else if (alarmActive && codePos < 5) {
+                enteredCode[codePos++] = k;
+                sendMsg("*"); // PuTTY movement evidence
+                char buf[21];
+                snprintf(buf, 21, "Code: %d/5 entered", codePos);
+                lcdRow(3, buf);
+            }
+        }
+        thread_sleep_for(10);
+    }
+}
